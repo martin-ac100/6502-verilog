@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Verilator / simulation build artifacts
+sim/obj_dir/
+*.so
+
+# Rust build artifacts
+rust-tui/target/

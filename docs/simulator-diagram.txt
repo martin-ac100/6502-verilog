@@ -1,0 +1,207 @@
+==============================================================================
+  MOS 6502 - HOW THE VERILOG MODEL IS CONNECTED WITH THE SIMULATOR
+==============================================================================
+
+The simulation engine is a chain of four layers:
+
+    Verilog RTL  -->  Verilator (C++ model)  -->  sim_main.cpp (C ABI)
+        -->  libmos6502.so  -->  Python / Rust consumers
+
+No layer below the .so knows anything about Verilator or RTL internals; no
+layer above it (TUI, headless mode, tests) knows anything about the C ABI
+except through the two small wrappers (ctypes / libloading).
+
+----------------------------------------------------------------------------
+  LAYER 1 - RTL (rtl/*.v)
+----------------------------------------------------------------------------
+  rtl/cpu_6502_core.v               rtl/ram_64k.v                     rtl/mmio_uart.v
+  _______________________________   _______________________________   ___________________________
+  MOS 6502 core (FSM)               64 KB byte RAM                    memory-mapped UART
+  14 states:                        $0000-$FFFF                       0x8000-0x8003
+    VEC_LO, VEC_HI                  comb read                         0x8000 status (read)
+    FETCH, IMM, ZP                  sync write                        0x8001 TX data (write)
+    ABS_LO, ABS_HI, REL             contents persist                  0x8002 RX data (read)
+    EXEC, PUSH, POP_SGL             across reset                      0x8003 reserved
+    RTS_LO, RTS_HI, RTI_P
+
+  registers:
+    pc, a, x, y, sp, p
+    FSM, opcode_reg
+
+  Three modules wired together by the top level (soc_6502.v):
+
+                              |
+                              v
+  +--------------------------------------------------------+
+  | soc_6502.v  (top level)                                |
+  |                                                        |
+  | address decode (16-bit bus):                           |
+  |  0x8000-0x80FF  -> mmio_uart                           |
+  |    (ce=1, sel = addr[1:0])                             |
+  |  everything else -> ram_64k                            |
+  |    (ce=1)                                              |
+  |                                                        |
+  | clock + reset wiring:                                  |
+  |  clk, rst_n broadcast to cpu/ram/uart                  |
+  |  rdy = 1  (always ready)                               |
+  |  cycle counter: increments on every enabled edge       |
+  |                                                        |
+  | debug ports pass straight through to the harness:      |
+  |  pc, a, x, y, sp, p, cycle_count,                      |
+  |  fsm_state, opcode                                     |
+  +--------------------------------------------------------+
+
+  Bus convention: the CPU always drives addr / rw / data_out; the
+  selected device returns data_in (ram_dout or mmio_dout per the decoder).
+
+----------------------------------------------------------------------------
+  LAYER 2 - Verilator generated C++ model  (sim/obj_dir/)
+----------------------------------------------------------------------------
+
+  verilator --cc --public-flat-rw --top-module soc_6502 rtl/*.v
+
+  generates:
+    obj_dir/Vsoc_6502.h        the generated model header
+    obj_dir/Vsoc_6502.cpp      the generated implementation
+    obj_dir/Vsoc_6502___024root.h  the "root" class -> internals
+
+  --public-flat-rw makes internals reachable straight from C++:
+    root->soc_6502__DOT__u_ram__DOT__mem         <- 64 KB RAM (backdoor)
+    root->soc_6502__DOT__u_uart__DOT__tx_queue   <- TX FIFO
+    root->soc_6502__DOT__u_uart__DOT__tx_head/tail/count
+    root->soc_6502__DOT__u_uart__DOT__rx_queue/tail/count
+
+  sim/Makefile then builds:
+    obj_dir/libVsoc_6502.a    (the generated model, static library)
+    obj_dir/libverilated.a    (Verilator runtime, static library)
+
+----------------------------------------------------------------------------
+  LAYER 3 - sim_main.cpp - extern "C" harness
+----------------------------------------------------------------------------
+
+  creates a Vsoc_6502 dut;  SimCtx { Vsoc_6502* dut } is the opaque handle
+
+  stepping (sim_step):
+    dut->clk = 1; dut->eval();    rising edge: FSM transitions
+    dut->clk = 0; dut->eval();    falling edge: settle
+
+  reset (sim_reset):
+    rst_n=0, eval, then `cycles` x (clk=1, eval; clk=0, eval),
+    then rst_n=1, eval
+
+  backdoor access via dut->rootp (bypassing the CPU entirely):
+    sim_load_bytes   writes mem[]
+    sim_read_mem     returns mem[addr]
+    sim_write_mem    sets   mem[addr] = val
+    sim_push_rx      appends a byte to rx_queue, bumps rx_tail/count
+    sim_pop_tx       takes a byte from tx_queue, bumps tx_head/count
+    sim_get_state    pc,a,x,y,sp,p,cycle_count   (read from dut)
+    sim_get_debug    fsm_state,opcode            (read from dut)
+
+  C ABI (extern "C", shipped as libmos6502.so):
+
+    sim_create()                -> SimCtx*
+    sim_destroy(ctx)
+    sim_reset(ctx, cycles)
+    sim_step(ctx)
+    sim_load_bytes(ctx, addr, data, len)
+    sim_read_mem(ctx, addr)     -> uint8_t
+    sim_write_mem(ctx, addr, val)
+    sim_push_rx(ctx, byte)      -> int  (1 ok / 0 full)
+    sim_pop_tx(ctx, &byte)      -> int  (1 ok / 0 empty)
+    sim_get_state(ctx, &CpuStateC)  -> pc a x y sp p cycle_count
+    sim_get_debug(ctx, &CpuDebugC)  -> fsm_state opcode
+
+----------------------------------------------------------------------------
+  LAYER 4 - consumers of libmos6502.so (one .so, two wrapper stacks)
+----------------------------------------------------------------------------
+
+                    sim/obj_dir/libmos6502.so
+                              |
+             +----------------+----------------+
+             |                                 |
+          ctypes                               libloading
+   (python/mos6502_sim/machine.py)   (rust-tui/src/ffi.rs)
+             |                                 |
+             v                                 v
+    +------------------+            +--------------------------------+
+    | STACK A: Python  |            | STACK B: Rust                 |
+    +------------------+            +--------------------------------+
+
+  STACK A - Python stack
+  ------------------------
+    python/mos6502_sim/machine.py
+      Mos6502Machine            (ctypes wrapper)
+        .so path: MOSHZ_LIBRARY env > sim/obj_dir/libmos6502.so
+        exposes:
+          reset / step / run_cycles / run_until_pc
+          load_bytes / load_hex / load_bin
+          read_mem / write_mem
+          read_uart / write_uart
+          get_state / get_debug
+              |
+              v
+    tui/  (Textual app)
+      session.py (DebugSession)  app.py (TUI)  disasm.py
+              |
+              v
+    tests/ (pytest)
+      smoke, instructions, disasm, session, TUI
+      (also drive Mos6502Machine directly)
+
+  STACK B - Rust stack
+  ------------------------
+    rust-tui/src/ffi.rs
+      Machine                   (libloading wrapper)
+        .so path: --lib > MOSHZ_LIBRARY > sim/obj_dir/ (default)
+        exposes:
+          reset / step / run_cycles
+          load_bytes
+          read_mem / write_mem
+          push_rx / pop_tx / read_uart
+          get_state / get_debug
+              |
+              v
+    rust-tui/src/session.rs
+      DebugSession
+        - load, reset, step
+        - TX drain, memory IO
+        - instruction decoding
+        - mirrors tui/session.py 1:1
+              |
+              v
+    rust-tui/src/app.rs         (App - commands, mode)
+    rust-tui/src/ui.rs          (ratatui render - panels, footer)
+    rust-tui/src/main.rs        (CLI + crossterm event loop)
+    rust-tui/src/headless.rs    (CLI headless mode)
+    rust-tui/src/demo.rs        (shared built-in demo)
+    rust-tui/examples/preview.rs
+    rust-tui/tests/integration.rs
+      (App -> step -> render, exactly as the live TUI does)
+
+  Python pytest and Rust tests both exercise the same .so through the same
+  wrappers - Rust's integration tests drive App + render through the exact
+  path the live TUI uses.
+
+----------------------------------------------------------------------------
+  IMPORTANT DISTINCTION
+----------------------------------------------------------------------------
+
+  The CPU never "sees" the harness and the harness never "sees" the RTL:
+
+    * the only entry points between consumers (TUI / headless / tests) and
+      the engine are the extern "C" functions in libmos6502.so;
+    * the only entry points from the harness into the engine are the
+      public_flat_rw backdoor signals (RAM mem[], UART queues) and the
+      externally-visible debug ports (pc, registers, FSM, cycle_count);
+    * no user code steps the machine by touching RTL or C++ internals.
+
+  Debug state visible to the user comes from the SoC debug ports, which are
+  wired straight from the core (soc_6502.v):
+
+      pc,a,x,y,sp,p        -> sim_get_state   (CpuStateC)
+      fsm_state, opcode    -> sim_get_debug    (CpuDebugC)
+
+  and are exposed again to the Python/Rust layers through the two wrappers.
+
+==============================================================================
