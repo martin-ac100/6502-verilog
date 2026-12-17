@@ -13,11 +13,33 @@ Requires Pillow (`pip install pillow`). Renders the frame at 1:1 cell size
 
 """
 import argparse
+import os
 import sys
 from PIL import Image, ImageDraw, ImageFont
 
-FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
-FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+# (regular, bold) monospace candidates, first match wins. The TUI uses
+# box-drawing glyphs, so any decent monospace TTF works.
+FONT_CANDIDATES = [
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"),
+    ("/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+     "/usr/share/fonts/TTF/JetBrainsMono-Bold.ttf"),
+    ("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+     "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf"),
+    ("/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+     "/usr/share/fonts/noto/NotoSansMono-Bold.ttf"),
+]
+
+
+def load_fonts(font_size: int):
+    for reg, bold in FONT_CANDIDATES:
+        if os.path.exists(reg) and os.path.exists(bold):
+            return (ImageFont.truetype(reg, font_size),
+                    ImageFont.truetype(bold, font_size))
+    raise SystemExit(
+        "no monospace TTF font found; checked:\n"
+        + "\n".join(f"  {reg}" for reg, _ in FONT_CANDIDATES)
+    )
 
 
 def parse_frame(path):
@@ -52,8 +74,7 @@ def main():
 
     w, h, cells = parse_frame(args.frame)
 
-    font_reg = ImageFont.truetype(FONT_REG, args.font_size)
-    font_bold = ImageFont.truetype(FONT_BOLD, args.font_size)
+    font_reg, font_bold = load_fonts(args.font_size)
 
     # Cell geometry: DejaVu Mono advance is ~0.602 em; measure it.
     cw = int(font_reg.getbbox("M")[2])  # advance of 'M'

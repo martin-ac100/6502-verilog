@@ -4,6 +4,25 @@ A minimal MOS 6502 mini computer in IEEE 1364-2005 Verilog, simulated with
 Verilator and driven by a Python control/inspection API and a Textual TUI
 debugger.
 
+## Screenshots
+
+Both TUI debuggers running the built-in "HELLO, 6502!" demo mid-execution —
+registers/flags, disassembly listing, hex memory with ASCII column, and the
+UART console:
+
+**Rust TUI** (`rust-tui/`):
+
+![Rust TUI debugger](docs/screenshots/rust-tui-demo.png)
+
+**Textual TUI** (`tui/`):
+
+![Textual TUI debugger](docs/screenshots/textual-tui.png)
+
+Screenshots are generated headlessly: the Rust frame via
+`cargo run --example preview -- demo frame.txt 110 34 23` +
+`scripts/make_preview.py` (Pillow); the Textual frame via
+`scripts/make_textual_preview.py` (Textual SVG export + cairosvg).
+
 ## Features
 
 - **CPU core** (`rtl/cpu_6502_core.v`) — an explicit FSM
@@ -14,6 +33,7 @@ debugger.
   - logic: AND, ORA, EOR (`imm/zp/abs/zp,X/abs,X`)
   - compares: CMP, CPX, CPY, BIT (all standard modes, carry untouched by BIT)
   - branches: BCC, BCS, BEQ, BNE, BMI, BPL, BVC, BVS
+  - index transfers: TAX, TXA, TAY, TYA, TSX, TXS
   - jumps/subroutines: JMP, JSR, RTS, RTI
   - flag ops: CLC, SEC, CLI, SEI, CLV, CLD, SED
   - NOP, BRK, stack (PHA, PLA, PHP, PLP)
